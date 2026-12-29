@@ -161,10 +161,18 @@ MIT
 
 ## Online search
 
-Needs `python`, `fzf`, `chafa` and `mpv`.
+Needs `python3`, `fzf`, `chafa` and `mpv` (distro-agnostic, stdlib only).
 
-    animwall search "ken kaneki"    # MotionBGs, plus Pexels if a key is set
-    animwall search -p ocean        # Pexels only (-m: MotionBGs only)
-    animwall search --set-key       # store your own free Pexels API key (chmod 600)
+Sources without an API key: **MotionBGs** (anime/gaming), **DesktopHut** (anime/gaming/sci-fi), **Mixkit** (nature/urban/abstract).  
+Optional API-key sources: **Pexels** and **Pixabay** (`--set-key pexels` / `--set-key pixabay`, stored with `chmod 600`).
 
-Videos provided by [Pexels](https://www.pexels.com) and MotionBGs; they belong to their authors.
+```sh
+animwall search "ken kaneki"      # all configured sources
+animwall search -m "cyberpunk"    # MotionBGs only (-d: DesktopHut, -x: Mixkit, -p: Pexels, -b: Pixabay)
+animwall search -s mixkit,desktophut ocean
+animwall search --set-key pexels  # or pixabay
+```
+
+In the picker: `enter` apply, `ctrl-d` save without applying, `ctrl-p` video preview (`mpv`), `tab` multi-select, `ctrl-o` open source page.
+
+Videos belong to their respective authors and providers (MotionBGs, DesktopHut, Mixkit, Pexels, Pixabay).

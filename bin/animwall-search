@@ -1,25 +1,74 @@
 #!/usr/bin/env python3
-"""animwall search: find, preview and apply live wallpapers from MotionBGs and Pexels."""
-import concurrent.futures, getpass, hashlib, json, os, re, shlex, shutil, subprocess, sys, time, urllib.parse, urllib.request
+"""animwall search: find, preview and apply live wallpapers from multiple providers."""
+import concurrent.futures, getpass, hashlib, html, json, os, re, shlex, shutil, subprocess, sys, threading, time, urllib.parse, urllib.request
 from html.parser import HTMLParser
 from pathlib import Path
 
-BASE = "https://motionbgs.com"
 CACHE = Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache") / "animwall"
 SEARCH_CACHE = CACHE / "search"
 CACHE_TTL = 300
-KEY_FILE = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config") / "animwall" / "pexels.key"
-MEDIA = re.compile(r"/media/(\d+)/([^/]+?)\.(\d+x\d+)\.jpg$")
+CONF_DIR = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config") / "animwall"
+
+UA = "animwall (+https://github.com/Maaar31/animwall)"
+MEDIA_MBG = re.compile(r"/media/(\d+)/([^/]+?)\.(\d+x\d+)\.jpg$")
+DH_IMG = re.compile(r"/images/([A-Za-z0-9]+)-([^/]+?)\.(?:webp|jpg|png)$")
+
+SOURCE_COLORS = {
+    "motionbgs": "\033[36m",   # cyan
+    "desktophut": "\033[35m",  # magenta
+    "mixkit": "\033[32m",      # green
+    "pexels": "\033[34m",      # blue
+    "pixabay": "\033[33m",     # yellow
+}
+RESET = "\033[0m"
+BOLD = "\033[1m"
+DIM = "\033[2m"
+GREEN = "\033[32m"
+
+
+def video_dir():
+    return Path(os.environ.get("ANIMWALL_VIDEO_DIR") or Path.home() / "Pictures/Wallpapers/anim")
+
+
+def local_dest(name, mid):
+    return video_dir() / (re.sub(r"[^\w.-]", "_", name) + f"-{mid}.mp4")
 
 
 def fetch(url, **headers):
-    headers["User-Agent"] = "animwall (+https://github.com/Maaar31/animwall)"
+    headers.setdefault("User-Agent", UA)
     req = urllib.request.Request(url, headers=headers)
-    return urllib.request.urlopen(req, timeout=30)
+    return urllib.request.urlopen(req, timeout=20)
 
 
-class Cards(HTMLParser):
-    """A card is <a href=/slug title=...> wrapping an <img src=.../media/ID/name.RES.jpg>."""
+# ---------------------------------------------------------------------------
+# API keys
+# ---------------------------------------------------------------------------
+def api_key(name, env_var):
+    if os.environ.get(env_var):
+        return os.environ[env_var].strip()
+    kf = CONF_DIR / f"{name}.key"
+    return kf.read_text().strip() if kf.exists() else ""
+
+
+def set_key(provider="pexels"):
+    urls = {"pexels": "pexels.com/api", "pixabay": "pixabay.com/api/docs/"}
+    if provider not in urls:
+        sys.exit(f"animwall: unknown key provider '{provider}' (use pexels or pixabay)")
+    key = getpass.getpass(f"{provider.capitalize()} API key (hidden, from {urls[provider]}): ").strip()
+    if not key:
+        sys.exit("animwall: empty key, nothing saved")
+    kf = CONF_DIR / f"{provider}.key"
+    kf.parent.mkdir(parents=True, exist_ok=True)
+    kf.touch(mode=0o600)
+    kf.chmod(0o600)
+    kf.write_text(key + "\n")
+    print(f"saved to {kf}")
+
+
+# ---------------------------------------------------------------------------
+# Providers
+# ---------------------------------------------------------------------------
+class MotionBGsParser(HTMLParser):
     def __init__(self):
         super().__init__()
         self.link, self.items = None, {}
@@ -30,56 +79,107 @@ class Cards(HTMLParser):
             self.link = a
         elif tag == "img" and self.link:
             src = a.get("src") or ""
-            m = MEDIA.search(src)
+            m = MEDIA_MBG.search(src)
             size = re.search(r"/(\d+)x(\d+)/media/", src)
-            if not m or (size and int(size[2]) > int(size[1])):  # skip phone formats
+            if not m or (size and int(size[2]) > int(size[1])):
                 return
             mid, name, _ = m.groups()
             title = re.sub(r"\s+(live|animated) wallpaper$", "", self.link.get("title") or name, flags=re.I)
-            self.items[mid] = (mid, name, " ".join(title.split()), urllib.parse.urljoin(BASE, src))
+            href = urllib.parse.urljoin("https://motionbgs.com", self.link.get("href") or "")
+            self.items[mid] = (mid, name, " ".join(title.split()), urllib.parse.urljoin("https://motionbgs.com", src), href)
 
     def handle_endtag(self, tag):
         if tag == "a":
             self.link = None
 
 
-def parse(doc):
-    p = Cards()
-    p.feed(doc)
+def search_motionbgs(query):
+    base = "https://motionbgs.com"
+    with fetch(f"{base}/search?" + urllib.parse.urlencode({"q": query})) as r:
+        p = MotionBGsParser()
+        p.feed(r.read().decode("utf-8", "replace"))
+    return [
+        ("motionbgs", mid, name, img, f"{base}/media/{mid}/{name}.960x540.mp4",
+         f"{base}/dl/hd/{mid}/", page, title, "HD")
+        for mid, name, title, img, page in p.items.values()
+    ]
+
+
+class DesktopHutParser(HTMLParser):
+    def __init__(self):
+        super().__init__()
+        self.card, self.items = None, {}
+
+    def handle_starttag(self, tag, attrs):
+        a = dict(attrs)
+        if tag == "a" and "wallpaper-card" in (a.get("class") or ""):
+            self.card = {"href": a.get("href") or "", "title": a.get("title") or "", "img": "", "preview": ""}
+        elif self.card and tag == "img":
+            src = a.get("src") or ""
+            if "/images/" in src:
+                self.card["img"] = urllib.parse.urljoin("https://www.desktophut.com", src)
+        elif self.card and tag == "video":
+            src = a.get("data-src") or a.get("src") or ""
+            if src:
+                self.card["preview"] = urllib.parse.urljoin("https://media.desktophut.com", src)
+
+    def handle_endtag(self, tag):
+        if tag == "a" and self.card:
+            m = DH_IMG.search(self.card["img"])
+            if m:
+                mid, slug = m.groups()
+                title = re.sub(r"\s*[—-]\s*animated wallpaper$", "", self.card["title"], flags=re.I)
+                title = re.sub(r"\s+(live|animated) wallpaper$", "", title, flags=re.I)
+                title = " ".join(title.split()) or slug.replace("-", " ").title()
+                preview = self.card["preview"] or f"https://media.desktophut.com/previews/{mid}-{slug}-preview.mp4"
+                dl = f"https://media.desktophut.com/files/{mid}-{slug}.mp4"
+                page = urllib.parse.urljoin("https://www.desktophut.com", self.card["href"])
+                self.items[mid] = ("desktophut", mid, slug, self.card["img"], preview, dl, page, title, "HD")
+            self.card = None
+
+
+def search_desktophut(query):
+    with fetch("https://www.desktophut.com/search?" + urllib.parse.urlencode({"q": query})) as r:
+        p = DesktopHutParser()
+        p.feed(r.read().decode("utf-8", "replace"))
     return list(p.items.values())
 
 
-def motionbgs(query):
-    with fetch(f"{BASE}/search?" + urllib.parse.urlencode({"q": query})) as r:
-        cards = parse(r.read().decode("utf-8", "replace"))
-    return [("motionbgs", mid, name, img, f"{BASE}/media/{mid}/{name}.960x540.mp4", f"{BASE}/dl/hd/{mid}/", title)
-            for mid, name, title, img in cards]
+def search_mixkit(query):
+    slug_q = re.sub(r"[^a-z0-9]+", "-", query.lower()).strip("-") or "nature"
+    url = f"https://mixkit.co/free-stock-video/discover/{urllib.parse.quote(slug_q)}/"
+    with fetch(url) as r:
+        doc = r.read().decode("utf-8", "replace")
+    avail_1080 = set(re.findall(r"https://assets\.mixkit\.co/videos/(\d+)/\1-1080\.mp4", doc))
+    items = []
+    for m in re.finditer(r'<script[^>]*schema_org_data-\d+[^>]*>(.*?)</script>', doc, re.S):
+        try:
+            data = json.loads(html.unescape(m.group(1)))
+        except ValueError:
+            continue
+        for obj in data.get("@graph", []):
+            if obj.get("@type") != "VideoObject":
+                continue
+            vid_id_m = re.search(r"-(\d+)/#video$", obj.get("@id") or "")
+            if not vid_id_m:
+                continue
+            mid = vid_id_m.group(1)
+            title = " ".join((obj.get("name") or f"mixkit-{mid}").split())
+            name = re.sub(r"[^a-z0-9]+", "-", title.lower()).strip("-") or "mixkit"
+            thumb_u = obj.get("thumbnailUrl") or f"https://assets.mixkit.co/videos/{mid}/{mid}-thumb-360-0.jpg"
+            preview_u = obj.get("embedUrl") or f"https://assets.mixkit.co/videos/{mid}/{mid}-360.mp4"
+            dl_u = f"https://assets.mixkit.co/videos/{mid}/{mid}-1080.mp4" if mid in avail_1080 else (obj.get("contentUrl") or preview_u)
+            qual = "1080p" if mid in avail_1080 else ("/".join(obj.get("videoQuality") or []) or "HD")
+            page_u = (obj.get("@id") or "").removesuffix("#video")
+            items.append(("mixkit", mid, name, thumb_u, preview_u, dl_u, page_u, title, qual))
+    return items
 
 
-def pexels_key():
-    if os.environ.get("PEXELS_API_KEY"):
-        return os.environ["PEXELS_API_KEY"].strip()
-    return KEY_FILE.read_text().strip() if KEY_FILE.exists() else ""
-
-
-def set_key():
-    key = getpass.getpass("Pexels API key (hidden, from pexels.com/api): ").strip()
-    if not key:
-        sys.exit("animwall: empty key, nothing saved")
-    KEY_FILE.parent.mkdir(parents=True, exist_ok=True)
-    KEY_FILE.touch(mode=0o600)
-    KEY_FILE.chmod(0o600)
-    KEY_FILE.write_text(key + "\n")
-    print(f"saved to {KEY_FILE}")
-
-
-def pexels_slug(video):
-    path = urllib.parse.urlsplit(video.get("url") or "").path.strip("/").split("/")[-1]
-    slug = re.sub(r"-\d+$", "", path)
-    return slug or "pexels"
-
-
-def pexels_items(data):
+def search_pexels(query):
+    url = "https://api.pexels.com/v1/videos/search?" + urllib.parse.urlencode(
+        {"query": query, "orientation": "landscape", "per_page": 25})
+    with fetch(url, Authorization=api_key("pexels", "PEXELS_API_KEY")) as r:
+        data = json.load(r)
     items = []
     for v in data.get("videos", []):
         files = [f for f in v.get("video_files", [])
@@ -87,26 +187,54 @@ def pexels_items(data):
         if not files:
             continue
         files.sort(key=lambda f: f["width"])
-        best = next((f for f in files if f["width"] >= 1920), files[-1])  # smallest >= 1080p
+        best = next((f for f in files if f["width"] >= 1920), files[-1])
         author = " ".join((v.get("user") or {}).get("name", "?").split())
-        items.append(("pexels", str(v["id"]), pexels_slug(v), v["image"], files[0]["link"], best["link"],
-                      f'{best["width"]}x{best["height"]} by {author}'))
+        path = urllib.parse.urlsplit(v.get("url") or "").path.strip("/").split("/")[-1]
+        slug = re.sub(r"-\d+$", "", path) or "pexels"
+        title = slug.replace("-", " ").title()
+        dur = f"{v['duration']}s" if v.get("duration") else ""
+        meta = " · ".join(p for p in (f"{best['width']}x{best['height']}", dur, author) if p)
+        items.append(("pexels", str(v["id"]), slug, v["image"], files[0]["link"], best["link"], v.get("url") or "", title, meta))
     return items
 
 
-def pexels(query):
-    url = "https://api.pexels.com/v1/videos/search?" + urllib.parse.urlencode(
-        {"query": query, "orientation": "landscape", "per_page": 30})
-    with fetch(url, Authorization=pexels_key()) as r:
-        return pexels_items(json.load(r))
+def search_pixabay(query):
+    url = "https://pixabay.com/api/videos/?" + urllib.parse.urlencode(
+        {"key": api_key("pixabay", "PIXABAY_API_KEY"), "q": query, "per_page": 25})
+    with fetch(url) as r:
+        data = json.load(r)
+    items = []
+    for h in data.get("hits", []):
+        vids = h.get("videos") or {}
+        best = vids.get("large") or vids.get("medium") or vids.get("small")
+        prev = vids.get("small") or vids.get("tiny") or best
+        if not best or not best.get("url"):
+            continue
+        if (best.get("height") or 0) > (best.get("width") or 0) > 0:
+            continue
+        mid = str(h["id"])
+        tags = ", ".join(t.strip() for t in (h.get("tags") or "").split(",")[:3] if t.strip())
+        title = tags.title() if tags else f"Pixabay {mid}"
+        slug = re.sub(r"[^a-z0-9]+", "-", title.lower()).strip("-") or "pixabay"
+        thumb_u = best.get("thumbnail") or prev.get("thumbnail") or ""
+        if not thumb_u:
+            continue
+        dur = f"{h['duration']}s" if h.get("duration") else ""
+        res = f"{best['width']}x{best['height']}" if best.get("width") else ""
+        meta = " · ".join(p for p in (res, dur, h.get("user") or "") if p)
+        items.append(("pixabay", mid, slug, thumb_u, prev["url"], best["url"], h.get("pageURL") or "", title, meta))
+    return items
 
 
-def ensure_thumb(url, mid):
+# ---------------------------------------------------------------------------
+# Cache & thumbnails
+# ---------------------------------------------------------------------------
+def ensure_thumb(url, key):
     CACHE.mkdir(parents=True, exist_ok=True)
-    f = CACHE / f"{mid}.jpg"
+    f = CACHE / f"{key}.img"
     if f.exists() and f.stat().st_size > 0:
         return f
-    part = CACHE / f".{mid}.{os.getpid()}.part"
+    part = CACHE / f".{key}.{os.getpid()}.part"
     try:
         with fetch(url) as r:
             part.write_bytes(r.read())
@@ -116,22 +244,28 @@ def ensure_thumb(url, mid):
     return f
 
 
-def thumb(url, mid):
+def thumb(url, key, title="", meta="", local_flag="0"):
     """Called by fzf for the highlighted line."""
+    cols = int(os.environ.get("FZF_PREVIEW_COLUMNS") or 60)
+    lines = int(os.environ.get("FZF_PREVIEW_LINES") or 30)
+    status = f"{GREEN}● local{RESET}" if local_flag == "1" else f"{DIM}○ online{RESET}"
+    print(f"{BOLD}{title[:cols]}{RESET}")
+    print(f"{DIM}{meta}{RESET}  {status}")
+    print(f"{DIM}{'─' * min(cols, 64)}{RESET}")
     try:
-        f = ensure_thumb(url, mid)
+        f = ensure_thumb(url, key)
     except (OSError, ValueError) as e:
-        print(f"preview unavailable: {e}")
+        print(f"{DIM}preview unavailable: {e}{RESET}")
         return
-    size = f'{os.environ.get("FZF_PREVIEW_COLUMNS", 60)}x{os.environ.get("FZF_PREVIEW_LINES", 30)}'
-    subprocess.run(["chafa", "--animate=off", "-s", size, str(f)])
+    img_lines = max(6, lines - 4)
+    subprocess.run(["chafa", "--animate=off", "-s", f"{cols}x{img_lines}", str(f)])
 
 
-def prefetch_thumbs(items, limit=20):
+def prefetch_thumbs(items, limit=24):
     pool = concurrent.futures.ThreadPoolExecutor(max_workers=6)
     for item in items[:limit]:
-        source, mid, _, img = item[0], item[1], item[2], item[3]
-        pool.submit(lambda u=img, k=f"{source}-{mid}": _safe_thumb(u, k))
+        src, mid, _, img = item[0], item[1], item[2], item[3]
+        pool.submit(_safe_thumb, img, f"{src}-{mid}")
     pool.shutdown(wait=False)
 
 
@@ -142,32 +276,38 @@ def _safe_thumb(url, key):
         pass
 
 
-def cached_search(source, find, query):
-    SEARCH_CACHE.mkdir(parents=True, exist_ok=True)
-    key = hashlib.sha256(f"{source}:{query}".encode()).hexdigest()[:24]
-    cache_file = SEARCH_CACHE / f"{key}.json"
-    if cache_file.exists() and (time.time() - cache_file.stat().st_mtime) < CACHE_TTL:
+def cached_search(source, fn, query, use_cache=True):
+    if use_cache:
+        SEARCH_CACHE.mkdir(parents=True, exist_ok=True)
+        key = hashlib.sha256(f"v2:{source}:{query}".encode()).hexdigest()[:24]
+        cf = SEARCH_CACHE / f"{key}.json"
+        if cf.exists() and (time.time() - cf.stat().st_mtime) < CACHE_TTL:
+            try:
+                return [tuple(x) for x in json.loads(cf.read_text())]
+            except (OSError, ValueError):
+                pass
+    res = fn(query)
+    if use_cache:
         try:
-            return [tuple(x) for x in json.loads(cache_file.read_text())]
-        except (OSError, ValueError):
+            (SEARCH_CACHE / f"{hashlib.sha256(f'v2:{source}:{query}'.encode()).hexdigest()[:24]}.json").write_text(json.dumps(res))
+        except OSError:
             pass
-    res = find(query)
-    try:
-        cache_file.write_text(json.dumps(res))
-    except OSError:
-        pass
     return res
 
 
-def download(source, mid, name, url):
-    folder = Path(os.environ.get("ANIMWALL_VIDEO_DIR") or Path.home() / "Pictures/Wallpapers/anim")
+# ---------------------------------------------------------------------------
+# Download & UI
+# ---------------------------------------------------------------------------
+def download(mid, name, url, title=""):
+    folder = video_dir()
     folder.mkdir(parents=True, exist_ok=True)
-    dest = folder / (re.sub(r"[^\w.-]", "_", name) + f"-{mid}.mp4")
+    dest = local_dest(name, mid)
     if urllib.parse.urlsplit(url).scheme != "https":
         sys.exit("animwall: refusing a non-HTTPS download")
-    if dest.exists():
+    if dest.exists() and dest.stat().st_size > 0:
         return dest
     part = dest.with_suffix(".part")
+    label = title or dest.name
     try:
         with fetch(url) as r, open(part, "wb") as out:
             head = r.read(12)
@@ -185,7 +325,10 @@ def download(source, mid, name, url):
                 done += len(chunk)
                 if tty and total > 0:
                     pct = min(100, done * 100 // total)
-                    print(f"\rdownloading... {pct:3d}% ({done / 1048576:.1f}/{total / 1048576:.1f} MB)", end="", flush=True)
+                    bar_w = 18
+                    filled = bar_w * pct // 100
+                    bar = "━" * filled + "─" * (bar_w - filled)
+                    print(f"\r{DIM}{label[:28]:<28}{RESET} {bar} {pct:3d}% ({done / 1048576:.1f}/{total / 1048576:.1f} MB)", end="", flush=True)
             if tty and total > 0:
                 print()
         part.replace(dest)
@@ -194,54 +337,164 @@ def download(source, mid, name, url):
     return dest
 
 
+def format_row(item):
+    src, mid, name, _, _, _, _, title, meta = item
+    c = SOURCE_COLORS.get(src, "")
+    badge = f"{c}{src:<10}{RESET}"
+    loc = f"{GREEN}●{RESET}" if local_dest(name, mid).exists() else f"{DIM} {RESET}"
+    loc_flag = "1" if local_dest(name, mid).exists() else "0"
+    disp_title = title if len(title) <= 44 else title[:41] + "..."
+    display = f"{badge} {loc} {disp_title:<44}  {DIM}{meta}{RESET}"
+    return "\t".join((*item, loc_flag, display))
+
+
+def run_with_spinner(label, fn):
+    if not sys.stderr.isatty():
+        return fn()
+    stop = threading.Event()
+    frames = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
+
+    def spin():
+        i = 0
+        while not stop.is_set():
+            print(f"\r{DIM}{frames[i % len(frames)]} {label}{RESET}", end="", file=sys.stderr, flush=True)
+            i += 1
+            stop.wait(0.08)
+        print(f"\r{' ' * (len(label) + 4)}\r", end="", file=sys.stderr, flush=True)
+
+    t = threading.Thread(target=spin, daemon=True)
+    t.start()
+    try:
+        return fn()
+    finally:
+        stop.set()
+        t.join()
+
+
 def main(args):
     if args[:1] == ["--thumb"]:
-        return thumb(args[1], args[2])
+        return thumb(args[1], args[2], args[3] if len(args) > 3 else "", args[4] if len(args) > 4 else "", args[5] if len(args) > 5 else "0")
     if args[:1] == ["--set-key"]:
-        return set_key()
-    sources = {"motionbgs": motionbgs, "pexels": pexels}
-    if args[:1] in (["-m"], ["-p"]):
-        only = "motionbgs" if args[0] == "-m" else "pexels"
-        sources, args = {only: sources[only]}, args[1:]
-        if only == "pexels" and not pexels_key():
-            sys.exit("animwall: no Pexels key, run: animwall search --set-key")
-    elif not pexels_key():
-        del sources["pexels"]
-    if not args:
-        sys.exit('usage: animwall search [-m|-p] "ken kaneki" | animwall search --set-key')
+        return set_key(args[1] if len(args) > 1 else "pexels")
+
+    all_sources = {
+        "motionbgs": search_motionbgs,
+        "desktophut": search_desktophut,
+        "mixkit": search_mixkit,
+        "pexels": search_pexels,
+        "pixabay": search_pixabay,
+    }
+    flag_map = {"-m": "motionbgs", "-d": "desktophut", "-x": "mixkit", "-p": "pexels", "-b": "pixabay"}
+
+    chosen = []
+    use_cache = True
+    query_parts = []
+    i = 0
+    while i < len(args):
+        a = args[i]
+        if a in flag_map:
+            chosen.append(flag_map[a])
+        elif a == "--no-cache":
+            use_cache = False
+        elif a in ("-s", "--source") and i + 1 < len(args):
+            i += 1
+            for s in args[i].split(","):
+                s = s.strip().lower()
+                if s not in all_sources:
+                    sys.exit(f"animwall: unknown provider '{s}' (available: {', '.join(all_sources)})")
+                chosen.append(s)
+        else:
+            query_parts.append(a)
+        i += 1
+
+    if chosen:
+        sources = {s: all_sources[s] for s in dict.fromkeys(chosen)}
+        if "pexels" in sources and not api_key("pexels", "PEXELS_API_KEY"):
+            sys.exit("animwall: no Pexels key, run: animwall search --set-key pexels")
+        if "pixabay" in sources and not api_key("pixabay", "PIXABAY_API_KEY"):
+            sys.exit("animwall: no Pixabay key, run: animwall search --set-key pixabay")
+    else:
+        sources = {
+            "motionbgs": search_motionbgs,
+            "desktophut": search_desktophut,
+            "mixkit": search_mixkit,
+        }
+        if api_key("pexels", "PEXELS_API_KEY"):
+            sources["pexels"] = search_pexels
+        if api_key("pixabay", "PIXABAY_API_KEY"):
+            sources["pixabay"] = search_pixabay
+
+    if not query_parts:
+        sys.exit(
+            'usage: animwall search [-m|-d|-x|-p|-b] [-s src1,src2] [--no-cache] "<query>"\n'
+            '       animwall search --set-key [pexels|pixabay]'
+        )
     for tool in ("fzf", "chafa", "mpv"):
         if not shutil.which(tool):
             sys.exit(f"animwall: {tool} is required for search")
-    query = " ".join(args)
-    items = []
-    with concurrent.futures.ThreadPoolExecutor(max_workers=len(sources)) as pool:
-        futs = {pool.submit(cached_search, src, fn, query): src for src, fn in sources.items()}
-        for fut, src in futs.items():
-            try:
-                items += fut.result()
-            except (OSError, ValueError) as e:  # one source failing must not hide the other
-                print(f"animwall: {src}: {e}", file=sys.stderr)
+
+    query = " ".join(query_parts)
+
+    def fetch_all():
+        out = []
+        with concurrent.futures.ThreadPoolExecutor(max_workers=len(sources)) as pool:
+            futs = {pool.submit(cached_search, src, fn, query, use_cache): src for src, fn in sources.items()}
+            for fut, src in futs.items():
+                try:
+                    out += fut.result()
+                except (OSError, ValueError) as e:
+                    print(f"\nanimwall: {src}: {e}", file=sys.stderr)
+        return out
+
+    items = run_with_spinner(f"searching {', '.join(sources)}...", fetch_all)
     if not items:
         sys.exit("no results")
+
     prefetch_thumbs(items)
-    # columns: source, id, name, thumbnail, preview, download, title (source and title are shown)
-    lines = "\n".join("\t".join(item) for item in items)
+    lines = "\n".join(format_row(item) for item in items)
     me = f"python3 {shlex.quote(str(Path(__file__).resolve()))}"
-    header = "enter: apply | ctrl-p: play preview (q to close)"
+    header = "enter apply · ctrl-d save · ctrl-p preview · tab multi · ctrl-o open"
     if "pexels" in sources:
-        header += " | Videos provided by Pexels"
+        header += " · Pexels"
+    if "pixabay" in sources:
+        header += " · Pixabay"
+
     fzf = subprocess.run(
-        ["fzf", "--delimiter=\t", "--with-nth=1,7", f"--header={header}",
-         f"--preview={me} --thumb {{4}} {{1}}-{{2}}", "--preview-window=right,60%",
-         f"--bind=ctrl-p:execute(mpv --loop --no-audio --really-quiet {{5}})"],
-        input=lines, stdout=subprocess.PIPE, text=True, env={**os.environ, "SHELL": "/bin/sh"})
-    if fzf.returncode:
+        [
+            "fzf", "--ansi", "--multi", "--delimiter=\t", "--with-nth=11",
+            "--layout=reverse", "--border=rounded", "--info=inline-right",
+            "--prompt=  ", "--pointer=▸", "--marker=✓",
+            "--color=pointer:cyan,marker:green,prompt:cyan,header:dim,border:bright-black,gutter:-1",
+            "--expect=enter,ctrl-d",
+            f"--header={header}",
+            f"--preview={me} --thumb {{4}} {{1}}-{{2}} {{8}} {{9}} {{10}}",
+            "--preview-window=right,56%,border-left",
+            "--bind=ctrl-p:execute(mpv --loop --no-audio --really-quiet --title='animwall preview' {5})",
+            "--bind=ctrl-o:execute-silent(xdg-open {7} >/dev/null 2>&1 &)",
+        ],
+        input=lines, stdout=subprocess.PIPE, text=True, env={**os.environ, "SHELL": "/bin/sh"},
+    )
+    if fzf.returncode or not fzf.stdout.strip():
         return
-    source, mid, name, _, _, url, _ = fzf.stdout.rstrip("\n").split("\t")
-    if not sys.stdout.isatty():
-        print("downloading...")
-    video = download(source, mid, name, url)
-    subprocess.run([os.environ.get("ANIMWALL_SELF", "animwall"), "set", str(video)], check=True)
+
+    out_lines = fzf.stdout.rstrip("\n").split("\n")
+    key = out_lines[0] if out_lines[0] in ("enter", "ctrl-d", "") else "enter"
+    selected = out_lines[1:] if out_lines[0] in ("enter", "ctrl-d", "") else out_lines
+    if not selected:
+        return
+
+    self_bin = os.environ.get("ANIMWALL_SELF", "animwall")
+    downloaded = []
+    for row in selected:
+        _, mid, name, _, _, dl_url, _, title, _, _, _ = row.split("\t")
+        if not sys.stdout.isatty():
+            print(f"downloading {title}...")
+        downloaded.append(download(mid, name, dl_url, title))
+
+    if key == "ctrl-d":
+        subprocess.run([self_bin, "sync"], check=False)
+    elif downloaded:
+        subprocess.run([self_bin, "set", str(downloaded[-1])], check=True)
 
 
 if __name__ == "__main__":
