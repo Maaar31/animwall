@@ -6,6 +6,7 @@ CONF_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/animwall"
 HERE="$(cd "$(dirname "$0")" && pwd)"
 
 install -Dm755 "$HERE/bin/animwall" "$PREFIX/bin/animwall"
+install -Dm755 "$HERE/bin/animwall-search" "$PREFIX/bin/animwall-search"
 mkdir -p "$CONF_DIR"
 if [ ! -f "$CONF_DIR/config" ]; then
   install -Dm644 "$HERE/config.example" "$CONF_DIR/config"

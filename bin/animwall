@@ -288,6 +288,7 @@ animwall $VERSION - animated wallpapers for Caelestia
 
   animwall sync [--prune]   make a thumbnail for every video (prune = delete orphan thumbnails)
   animwall set <video>      select a video in Caelestia (and play it)
+  animwall search <words>   find a wallpaper online, preview it, apply it
   animwall random           select a random video
   animwall watch            daemon: follows Caelestia's wallpaper, plays/stops the video, handles pausing
   animwall apply            one-shot: sync the player with Caelestia's current wallpaper
@@ -303,6 +304,7 @@ EOF
 case "${1:-help}" in
   sync)    shift; cmd_sync "$@" ;;
   set)     shift; cmd_set "$@" ;;
+  search)  shift; ANIMWALL_VIDEO_DIR="$VIDEO_DIR" ANIMWALL_SELF="$(realpath -- "$0")" exec "$(dirname -- "$(realpath -- "$0")")/animwall-search" "$@" ;;
   random)  cmd_random ;;
   watch)   cmd_watch ;;
   apply)   cmd_apply ;;

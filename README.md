@@ -157,3 +157,13 @@ Then remove `animwall watch` from your Hyprland config.
 ## License
 
 MIT
+
+## Online search
+
+Needs `python`, `fzf`, `chafa` and `mpv`.
+
+    animwall search "ken kaneki"    # MotionBGs, plus Pexels if a key is set
+    animwall search -p ocean        # Pexels only (-m: MotionBGs only)
+    animwall search --set-key       # store your own free Pexels API key (chmod 600)
+
+Videos provided by [Pexels](https://www.pexels.com) and MotionBGs; they belong to their authors.
