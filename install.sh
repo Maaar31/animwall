@@ -27,6 +27,15 @@ if [ ${#missing[@]} -gt 0 ]; then
   echo "  (caelestia is your existing Caelestia install)"
 fi
 
+opt_missing=()
+for b in python3 fzf chafa mpv; do
+  command -v "$b" >/dev/null 2>&1 || opt_missing+=("$b")
+done
+if [ ${#opt_missing[@]} -gt 0 ]; then
+  echo
+  echo "optional (for 'animwall search'): ${opt_missing[*]}"
+fi
+
 case ":$PATH:" in
   *":$PREFIX/bin:"*) ;;
   *) echo; echo "$PREFIX/bin is not in your PATH. fish: fish_add_path $PREFIX/bin   bash/zsh: export PATH=\"$PREFIX/bin:\$PATH\"" ;;

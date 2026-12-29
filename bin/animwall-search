@@ -1,11 +1,13 @@
 #!/usr/bin/env python3
 """animwall search: find, preview and apply live wallpapers from MotionBGs and Pexels."""
-import getpass, json, os, re, shutil, subprocess, sys, urllib.parse, urllib.request
+import concurrent.futures, getpass, hashlib, json, os, re, shlex, shutil, subprocess, sys, time, urllib.parse, urllib.request
 from html.parser import HTMLParser
 from pathlib import Path
 
 BASE = "https://motionbgs.com"
 CACHE = Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache") / "animwall"
+SEARCH_CACHE = CACHE / "search"
+CACHE_TTL = 300
 KEY_FILE = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config") / "animwall" / "pexels.key"
 MEDIA = re.compile(r"/media/(\d+)/([^/]+?)\.(\d+x\d+)\.jpg$")
 
@@ -71,6 +73,12 @@ def set_key():
     print(f"saved to {KEY_FILE}")
 
 
+def pexels_slug(video):
+    path = urllib.parse.urlsplit(video.get("url") or "").path.strip("/").split("/")[-1]
+    slug = re.sub(r"-\d+$", "", path)
+    return slug or "pexels"
+
+
 def pexels_items(data):
     items = []
     for v in data.get("videos", []):
@@ -81,7 +89,7 @@ def pexels_items(data):
         files.sort(key=lambda f: f["width"])
         best = next((f for f in files if f["width"] >= 1920), files[-1])  # smallest >= 1080p
         author = " ".join((v.get("user") or {}).get("name", "?").split())
-        items.append(("pexels", str(v["id"]), "pexels", v["image"], files[0]["link"], best["link"],
+        items.append(("pexels", str(v["id"]), pexels_slug(v), v["image"], files[0]["link"], best["link"],
                       f'{best["width"]}x{best["height"]} by {author}'))
     return items
 
@@ -93,15 +101,62 @@ def pexels(query):
         return pexels_items(json.load(r))
 
 
-def thumb(url, mid):
-    """Called by fzf for the highlighted line."""
+def ensure_thumb(url, mid):
     CACHE.mkdir(parents=True, exist_ok=True)
     f = CACHE / f"{mid}.jpg"
-    if not f.exists():
+    if f.exists() and f.stat().st_size > 0:
+        return f
+    part = CACHE / f".{mid}.{os.getpid()}.part"
+    try:
         with fetch(url) as r:
-            f.write_bytes(r.read())
+            part.write_bytes(r.read())
+        part.replace(f)
+    finally:
+        part.unlink(missing_ok=True)
+    return f
+
+
+def thumb(url, mid):
+    """Called by fzf for the highlighted line."""
+    try:
+        f = ensure_thumb(url, mid)
+    except (OSError, ValueError) as e:
+        print(f"preview unavailable: {e}")
+        return
     size = f'{os.environ.get("FZF_PREVIEW_COLUMNS", 60)}x{os.environ.get("FZF_PREVIEW_LINES", 30)}'
     subprocess.run(["chafa", "--animate=off", "-s", size, str(f)])
+
+
+def prefetch_thumbs(items, limit=20):
+    pool = concurrent.futures.ThreadPoolExecutor(max_workers=6)
+    for item in items[:limit]:
+        source, mid, _, img = item[0], item[1], item[2], item[3]
+        pool.submit(lambda u=img, k=f"{source}-{mid}": _safe_thumb(u, k))
+    pool.shutdown(wait=False)
+
+
+def _safe_thumb(url, key):
+    try:
+        ensure_thumb(url, key)
+    except (OSError, ValueError):
+        pass
+
+
+def cached_search(source, find, query):
+    SEARCH_CACHE.mkdir(parents=True, exist_ok=True)
+    key = hashlib.sha256(f"{source}:{query}".encode()).hexdigest()[:24]
+    cache_file = SEARCH_CACHE / f"{key}.json"
+    if cache_file.exists() and (time.time() - cache_file.stat().st_mtime) < CACHE_TTL:
+        try:
+            return [tuple(x) for x in json.loads(cache_file.read_text())]
+        except (OSError, ValueError):
+            pass
+    res = find(query)
+    try:
+        cache_file.write_text(json.dumps(res))
+    except OSError:
+        pass
+    return res
 
 
 def download(source, mid, name, url):
@@ -119,7 +174,20 @@ def download(source, mid, name, url):
             if head[4:8] != b"ftyp":
                 sys.exit("animwall: the site did not send an MP4")
             out.write(head)
-            shutil.copyfileobj(r, out)
+            total = int(r.headers.get("Content-Length") or 0)
+            done = len(head)
+            tty = sys.stdout.isatty()
+            while True:
+                chunk = r.read(65536)
+                if not chunk:
+                    break
+                out.write(chunk)
+                done += len(chunk)
+                if tty and total > 0:
+                    pct = min(100, done * 100 // total)
+                    print(f"\rdownloading... {pct:3d}% ({done / 1048576:.1f}/{total / 1048576:.1f} MB)", end="", flush=True)
+            if tty and total > 0:
+                print()
         part.replace(dest)
     finally:
         part.unlink(missing_ok=True)
@@ -144,26 +212,34 @@ def main(args):
     for tool in ("fzf", "chafa", "mpv"):
         if not shutil.which(tool):
             sys.exit(f"animwall: {tool} is required for search")
+    query = " ".join(args)
     items = []
-    for source, find in sources.items():
-        try:
-            items += find(" ".join(args))
-        except (OSError, ValueError) as e:  # one source failing must not hide the other
-            print(f"animwall: {source}: {e}", file=sys.stderr)
+    with concurrent.futures.ThreadPoolExecutor(max_workers=len(sources)) as pool:
+        futs = {pool.submit(cached_search, src, fn, query): src for src, fn in sources.items()}
+        for fut, src in futs.items():
+            try:
+                items += fut.result()
+            except (OSError, ValueError) as e:  # one source failing must not hide the other
+                print(f"animwall: {src}: {e}", file=sys.stderr)
     if not items:
         sys.exit("no results")
+    prefetch_thumbs(items)
     # columns: source, id, name, thumbnail, preview, download, title (source and title are shown)
     lines = "\n".join("\t".join(item) for item in items)
-    me = f"python3 '{Path(__file__).resolve()}'"
+    me = f"python3 {shlex.quote(str(Path(__file__).resolve()))}"
+    header = "enter: apply | ctrl-p: play preview (q to close)"
+    if "pexels" in sources:
+        header += " | Videos provided by Pexels"
     fzf = subprocess.run(
-        ["fzf", "--delimiter=\t", "--with-nth=1,7", "--header=enter: apply | ctrl-p: play preview (q to close) | Videos provided by Pexels",
+        ["fzf", "--delimiter=\t", "--with-nth=1,7", f"--header={header}",
          f"--preview={me} --thumb {{4}} {{1}}-{{2}}", "--preview-window=right,60%",
          f"--bind=ctrl-p:execute(mpv --loop --no-audio --really-quiet {{5}})"],
         input=lines, stdout=subprocess.PIPE, text=True, env={**os.environ, "SHELL": "/bin/sh"})
     if fzf.returncode:
         return
     source, mid, name, _, _, url, _ = fzf.stdout.rstrip("\n").split("\t")
-    print("downloading...")
+    if not sys.stdout.isatty():
+        print("downloading...")
     video = download(source, mid, name, url)
     subprocess.run([os.environ.get("ANIMWALL_SELF", "animwall"), "set", str(video)], check=True)
 

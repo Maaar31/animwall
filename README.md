@@ -18,7 +18,7 @@ So switching between animated and static wallpapers is just picking a different 
 
 ## Features
 
-- One command, `animwall`, with subcommands (`sync`, `set`, `random`, `watch`, `toggle`, `stop`, `status`, `doctor`)
+- One command, `animwall`, with subcommands (`sync`, `set`, `search`, `random`, `watch`, `toggle`, `stop`, `status`, `doctor`)
 - Automatic pause (the video is frozen, not just hidden):
   - on battery
   - when a fullscreen window is on the active workspace (Hyprland)
@@ -103,6 +103,7 @@ Apply Lua config changes by logging out and in rather than reloading: a reload c
 ```
 animwall sync [--prune]   make thumbnails for new videos (--prune removes orphan ones)
 animwall set <video>      select a video in Caelestia and play it
+animwall search <words>   find a wallpaper online, preview it, apply it
 animwall random           select a random video
 animwall watch            daemon (start it from Hyprland)
 animwall apply            one-shot sync of the player with Caelestia's current wallpaper

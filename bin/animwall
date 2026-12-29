@@ -65,10 +65,10 @@ list_videos() {
 
 make_thumb() {  # make_thumb <video> <png>
   local v="$1" t="$2"
-  ffmpeg -nostdin -y -loglevel error -ss "$FRAME_AT" -i "$v" -frames:v 1 "$t" 2>/dev/null
+  ffmpeg -nostdin -y -loglevel error -ss "$FRAME_AT" -i "$v" -an -sn -dn -frames:v 1 "$t" 2>/dev/null
   if [ ! -s "$t" ]; then   # video shorter than FRAME_AT
     rm -f "$t"
-    ffmpeg -nostdin -y -loglevel error -i "$v" -frames:v 1 "$t" 2>/dev/null
+    ffmpeg -nostdin -y -loglevel error -i "$v" -an -sn -dn -frames:v 1 "$t" 2>/dev/null
   fi
   [ -s "$t" ]
 }
@@ -83,11 +83,12 @@ thumb_for() {  # thumb_for <video> -> thumbnail path
 # Player management (mpvpaper processes, tracked by pid)
 # ---------------------------------------------------------------------------
 live_pids() {
-  local pid
+  local pid comm
   [ -f "$RUN/pids" ] || return 0
-  while read -r pid; do
+  while IFS= read -r pid; do
     [ -n "$pid" ] || continue
-    [ "$(cat "/proc/$pid/comm" 2>/dev/null)" = "mpvpaper" ] && echo "$pid"
+    IFS= read -r comm < "/proc/$pid/comm" 2>/dev/null || continue
+    [ "$comm" = "mpvpaper" ] && printf '%s\n' "$pid"
   done < "$RUN/pids"
   return 0
 }
@@ -95,11 +96,21 @@ live_pids() {
 players_running() { [ -n "$(live_pids)" ]; }
 
 stop_players() {
-  local pid
-  for pid in $(live_pids); do
-    kill -CONT "$pid" 2>/dev/null   # a stopped process ignores TERM until continued
-    kill -TERM "$pid" 2>/dev/null
-  done
+  local pids pid i
+  pids="$(live_pids)"
+  if [ -n "$pids" ]; then
+    for pid in $pids; do
+      kill -CONT "$pid" 2>/dev/null   # a stopped process ignores TERM until continued
+      kill -TERM "$pid" 2>/dev/null
+    done
+    for i in 1 2 3 4 5 6 7 8 9 10; do
+      [ -z "$(live_pids)" ] && break
+      sleep 0.05
+    done
+    for pid in $(live_pids); do
+      kill -KILL "$pid" 2>/dev/null
+    done
+  fi
   : > "$RUN/pids"
   rm -f "$RUN/current"
 }
@@ -137,10 +148,11 @@ signal_players() {  # signal_players STOP|CONT
 # Pause conditions
 # ---------------------------------------------------------------------------
 on_battery() {
-  local f
+  local f status
   for f in /sys/class/power_supply/BAT*/status; do
     [ -r "$f" ] || continue
-    [ "$(cat "$f")" = "Discharging" ] && return 0
+    IFS= read -r status < "$f" 2>/dev/null || continue
+    [ "$status" = "Discharging" ] && return 0
   done
   return 1
 }
@@ -152,12 +164,27 @@ fullscreen_active() {
 }
 
 guard_loop() {
-  local want
+  local want last_want="" pids_now last_pids=""
   while sleep "$GUARD_INTERVAL"; do
+    pids_now="$(live_pids)"
+    if [ -z "$pids_now" ]; then
+      last_want=""
+      last_pids=""
+      continue
+    fi
     want=CONT
     if [ "$BATTERY_PAUSE" = 1 ] && on_battery; then want=STOP; fi
     if [ "$FULLSCREEN_PAUSE" = 1 ] && fullscreen_active; then want=STOP; fi
-    signal_players "$want"   # idempotent: safe to repeat
+    if [ "$want" != "$last_want" ] || [ "$pids_now" != "$last_pids" ]; then
+      signal_players "$want"
+      # If STOP was skipped for a fresh (<3s) pid, keep retrying next tick
+      if [ "$want" = "STOP" ] && [ -n "$(ps -o etimes= -p "${pids_now//$'\n'/,}" 2>/dev/null | awk '$1 < 3 {print 1}')" ]; then
+        last_want=""
+      else
+        last_want="$want"
+        last_pids="$pids_now"
+      fi
+    fi
   done
 }
 
@@ -167,8 +194,8 @@ guard_loop() {
 cmd_apply() {
   # Look at the wallpaper Caelestia currently shows. If it is one of our
   # thumbnails, play the matching video. Anything else: stop the video.
-  local p name stem vid
-  p="$(cat "$CAELESTIA_STATE" 2>/dev/null || true)"
+  local p="" name stem vid
+  [ -r "$CAELESTIA_STATE" ] && IFS= read -r p < "$CAELESTIA_STATE" || true
   name="$(basename -- "$p")"
   if [[ "$name" == "$THUMB_PREFIX"*.png ]]; then
     stem="${name#"$THUMB_PREFIX"}"; stem="${stem%.png}"
@@ -181,15 +208,32 @@ cmd_apply() {
 }
 
 cmd_sync() {
-  local prune=0 v t n=0
+  local prune=0 v t n=0 jobs=0 max_jobs=4
+  local -a created=()
   [ "${1:-}" = "--prune" ] && prune=1
   mkdir -p "$WALL_DIR" "$VIDEO_DIR"
   while IFS= read -r v; do
     [ -n "$v" ] || continue
     t="$(thumb_for "$v")"
     [ -s "$t" ] && continue
-    if make_thumb "$v" "$t"; then echo "thumbnail: $t"; n=$((n+1)); else echo "failed: $v" >&2; fi
+    created+=("$t")
+    (
+      if make_thumb "$v" "$t"; then
+        echo "thumbnail: $t"
+      else
+        echo "failed: $v" >&2
+      fi
+    ) &
+    jobs=$((jobs + 1))
+    if [ "$jobs" -ge "$max_jobs" ]; then
+      wait -n 2>/dev/null || wait
+      jobs=$((jobs - 1))
+    fi
   done < <(list_videos)
+  wait
+  for t in "${created[@]}"; do
+    [ -s "$t" ] && n=$((n + 1))
+  done
   if [ "$prune" = 1 ]; then
     shopt -s nullglob
     for t in "$WALL_DIR/$THUMB_PREFIX"*.png; do
@@ -202,11 +246,17 @@ cmd_sync() {
 }
 
 cmd_set() {  # animwall set <video>  -> select it in Caelestia (and play it)
-  local v t
+  local v t v_dir target
   [ $# -ge 1 ] || die "usage: animwall set <video>"
   v="$(realpath -- "$1")"; [ -f "$v" ] || die "no such file: $1"
+  mkdir -p "$WALL_DIR" "$VIDEO_DIR"
+  v_dir="$(realpath -- "$VIDEO_DIR")"
+  if [ "$(dirname -- "$v")" != "$v_dir" ]; then
+    target="$VIDEO_DIR/$(basename -- "$v")"
+    [ -e "$target" ] || ln -s -- "$v" "$target"
+    v="$target"
+  fi
   t="$(thumb_for "$v")"
-  mkdir -p "$WALL_DIR"
   [ -s "$t" ] || make_thumb "$v" "$t" || die "could not extract a frame from $v"
   caelestia wallpaper -n -f "$t"
 }
@@ -226,8 +276,9 @@ cmd_watch() {
   exec 9>"$RUN/watch.lock"
   flock -n 9 || { echo "animwall: watch is already running" >&2; exit 0; }
 
-  local state_dir
+  local state_dir state_file fname
   state_dir="$(dirname -- "$CAELESTIA_STATE")"
+  state_file="$(basename -- "$CAELESTIA_STATE")"
   mkdir -p "$state_dir"
 
   trap 'pkill -P $$ 2>/dev/null; stop_players' EXIT
@@ -235,8 +286,10 @@ cmd_watch() {
 
   guard_loop 9>&- &
   cmd_apply
-  while read -r _; do
-    sleep 0.2
+  while IFS= read -r fname; do
+    [ "$fname" = "$state_file" ] || continue
+    # Collapse burst writes into a single apply
+    while IFS= read -r -t 0.15 _; do :; done
     cmd_apply
   done < <(inotifywait -m -q -e close_write,moved_to,create --format '%f' "$state_dir" 9>&-)
 }
@@ -263,6 +316,9 @@ cmd_doctor() {
   echo
   for bin in mpvpaper ffmpeg inotifywait flock caelestia; do
     if command -v "$bin" >/dev/null 2>&1; then echo "  [ok] $bin"; else echo "  [!!] $bin is missing"; fi
+  done
+  for bin in python3 fzf chafa mpv; do
+    if command -v "$bin" >/dev/null 2>&1; then echo "  [ok] $bin (search)"; else echo "  [i]  $bin missing (optional, needed for 'animwall search')"; fi
   done
   echo
   [ -d "$WALL_DIR" ]  && echo "  [ok] wallpaper dir exists" || echo "  [!!] wallpaper dir does not exist"
