@@ -252,6 +252,32 @@ wallfx_rebuild_img() {  # wallfx_rebuild_img <image>
   ) 8>"$RUN/wallfx.lock"
 }
 
+rebuild_with_progress() {  # rebuild_with_progress <img1> [img2 ...]
+  wallfx_available || return 0
+  local total=$# idx=0 o=0 c=0 img name status
+  [ "$total" -gt 0 ] || return 0
+  for img in "$@"; do
+    idx=$((idx + 1))
+    name="$(basename -- "$img")"
+    if [ -t 1 ]; then
+      printf '\r\033[K[%d/%d] rebuilding: %s...' "$idx" "$total" "$name"
+    fi
+    if (flock -w 120 8 && nice -n 15 wallfx perfil "$img" >/dev/null 2>&1) 8>"$RUN/wallfx.lock"; then
+      status="outline"
+      o=$((o + 1))
+    else
+      status="contagion"
+      c=$((c + 1))
+    fi
+    if [ -t 1 ]; then
+      printf '\r\033[K[%d/%d] %s -> %s\n' "$idx" "$total" "$name" "$status"
+    else
+      printf '[%d/%d] %s -> %s\n' "$idx" "$total" "$name" "$status"
+    fi
+  done
+  printf 'rebuild done: %d processed (%d outline, %d contagion)\n' "$total" "$o" "$c"
+}
+
 apply_backend_wallpaper() {  # apply_backend_wallpaper <thumb> <video>
   local t="$1" v="$2"
   mkdir -p "$(dirname -- "$STATE_FILE")"
@@ -318,7 +344,7 @@ cmd_apply() {
 
 cmd_sync() {
   local prune=0 v t n=0 jobs=0 max_jobs=4
-  local -a created=()
+  local -a created=() rebuilt_targets=()
   [ "${1:-}" = "--prune" ] && prune=1
   mkdir -p "$WALL_DIR" "$VIDEO_DIR"
   while IFS= read -r v; do
@@ -343,9 +369,12 @@ cmd_sync() {
   for t in "${created[@]}"; do
     if [ -s "$t" ]; then
       n=$((n + 1))
-      wallfx_rebuild_img "$t"
+      rebuilt_targets+=("$t")
     fi
   done
+  if [ "${#rebuilt_targets[@]}" -gt 0 ]; then
+    rebuild_with_progress "${rebuilt_targets[@]}"
+  fi
   if [ "$prune" = 1 ]; then
     shopt -s nullglob
     for t in "$WALL_DIR/$THUMB_PREFIX"*.png; do
@@ -378,7 +407,13 @@ cmd_set() {  # animwall set <video>  -> select it and play it
 
 cmd_rebuild() {
   wallfx_available || die "wallfx not found (or WALLFX_AUTO=0)"
-  wallfx warm "$WALL_DIR"
+  local -a imgs=()
+  local f
+  while IFS= read -r f; do
+    [ -n "$f" ] && imgs+=("$f")
+  done < <(find "$WALL_DIR" -maxdepth 1 -type f \( -iname '*.png' -o -iname '*.jpg' -o -iname '*.jpeg' -o -iname '*.webp' \) 2>/dev/null | sort)
+  [ "${#imgs[@]}" -gt 0 ] || die "no wallpapers found in $WALL_DIR"
+  rebuild_with_progress "${imgs[@]}"
 }
 
 cmd_random() {

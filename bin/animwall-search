@@ -306,16 +306,19 @@ def cached_search(source, fn, query, use_cache=True):
 # ---------------------------------------------------------------------------
 # Download & UI
 # ---------------------------------------------------------------------------
-def download(mid, name, url, title=""):
+def download(mid, name, url, title="", idx=0, total_items=1):
     folder = video_dir()
     folder.mkdir(parents=True, exist_ok=True)
     dest = local_dest(name, mid)
     if urllib.parse.urlsplit(url).scheme != "https":
         sys.exit("animwall: refusing a non-HTTPS download")
+    prefix = f"[{idx}/{total_items}] " if total_items > 1 else ""
+    label = title or dest.name
     if dest.exists() and dest.stat().st_size > 0:
+        if total_items > 1:
+            print(f"{DIM}{prefix}{label[:36]} (already local){RESET}")
         return dest
     part = dest.with_suffix(".part")
-    label = title or dest.name
     try:
         with fetch(url) as r, open(part, "wb") as out:
             head = r.read(12)
@@ -336,7 +339,7 @@ def download(mid, name, url, title=""):
                     bar_w = 18
                     filled = bar_w * pct // 100
                     bar = "━" * filled + "─" * (bar_w - filled)
-                    print(f"\r{DIM}{label[:28]:<28}{RESET} {bar} {pct:3d}% ({done / 1048576:.1f}/{total / 1048576:.1f} MB)", end="", flush=True)
+                    print(f"\r{DIM}{prefix}{label[:24]:<24}{RESET} {bar} {pct:3d}% ({done / 1048576:.1f}/{total / 1048576:.1f} MB)", end="", flush=True)
             if tty and total > 0:
                 print()
         part.replace(dest)
@@ -461,7 +464,7 @@ def main(args):
     prefetch_thumbs(items)
     lines = "\n".join(format_row(item) for item in items)
     me = f"python3 {shlex.quote(str(Path(__file__).resolve()))}"
-    header = "enter apply · ctrl-d save · ctrl-p preview · tab multi · ctrl-o open"
+    header = "tab select · enter apply · ctrl-d save all · ctrl-p preview · ctrl-o open"
     if "pexels" in sources:
         header += " · Pexels"
     if "pixabay" in sources:
@@ -493,15 +496,18 @@ def main(args):
 
     self_bin = os.environ.get("ANIMWALL_SELF", "animwall")
     downloaded = []
-    for row in selected:
+    total_sel = len(selected)
+    for idx, row in enumerate(selected, 1):
         _, mid, name, _, _, dl_url, _, title, _, _, _ = row.split("\t")
         if not sys.stdout.isatty():
-            print(f"downloading {title}...")
-        downloaded.append(download(mid, name, dl_url, title))
+            print(f"[{idx}/{total_sel}] downloading {title}...")
+        downloaded.append(download(mid, name, dl_url, title, idx, total_sel))
 
     if key == "ctrl-d":
         subprocess.run([self_bin, "sync"], check=False)
     elif downloaded:
+        if len(downloaded) > 1:
+            subprocess.run([self_bin, "sync"], check=False)
         subprocess.run([self_bin, "set", str(downloaded[-1])], check=True)
 
 
