@@ -246,12 +246,10 @@ wallfx_rebuild_img() {  # wallfx_rebuild_img <image>
   local img="$1"
   wallfx_available || return 0
   [ -f "$img" ] || return 0
-  wallfx perfil "$img" >/dev/null 2>&1 || true
-}
-
-wallfx_warm_bg() {
-  wallfx_available || return 0
-  (wallfx warm "$WALL_DIR" >/dev/null 2>&1 &)
+  (
+    flock -w 120 8 || exit 0
+    nice -n 15 wallfx perfil "$img" >/dev/null 2>&1 || true
+  ) 8>"$RUN/wallfx.lock"
 }
 
 apply_backend_wallpaper() {  # apply_backend_wallpaper <thumb> <video>
@@ -331,7 +329,6 @@ cmd_sync() {
     (
       if make_thumb "$v" "$t"; then
         echo "thumbnail: $t"
-        wallfx_rebuild_img "$t"
       else
         echo "failed: $v" >&2
       fi
@@ -344,7 +341,10 @@ cmd_sync() {
   done < <(list_videos)
   wait
   for t in "${created[@]}"; do
-    [ -s "$t" ] && n=$((n + 1))
+    if [ -s "$t" ]; then
+      n=$((n + 1))
+      wallfx_rebuild_img "$t"
+    fi
   done
   if [ "$prune" = 1 ]; then
     shopt -s nullglob
@@ -442,7 +442,6 @@ cmd_watch() {
 
   guard_loop 9>&- &
   watch_library_loop 9>&- &
-  wallfx_warm_bg
   cmd_apply
   while IFS= read -r fname; do
     [ "$fname" = "$state_file" ] || continue
