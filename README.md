@@ -1,45 +1,72 @@
+<div align="center">
+
 # animwall
 
-Animated (video) wallpapers for **stock [Caelestia](https://github.com/caelestia-dots/caelestia)**, using [mpvpaper](https://github.com/GhostNaN/mpvpaper). No fork of the shell required.
+**Animated video wallpapers for Linux desktops** — powered by [mpvpaper](https://github.com/GhostNaN/mpvpaper), with built-in online search and automatic transition prep.
 
-> Unofficial. Not affiliated with the Caelestia project.
+Works with **Caelestia**, **Wayland** (`swww`, `awww`, `hyprpaper`, `swaybg`), **GNOME**, **KDE Plasma**, **XFCE**, and **X11** (`feh`, `xwallpaper`).
+
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+[![Linux](https://img.shields.io/badge/Platform-Linux%20(Wayland%20%26%20X11)-informational)](#requirements)
 
 ![demo](demo.gif)
 
-## How it works
+</div>
 
-Caelestia's wallpaper picker only handles images. animwall works around that:
-
-1. For every video it makes a thumbnail named `anim-<video name>.png` in your Caelestia wallpaper folder.
-2. You pick that thumbnail in Caelestia's picker (launcher, then `>wallpaper`). Caelestia uses it as a normal wallpaper, so your colour scheme follows the video.
-3. A small daemon (`animwall watch`) sees that Caelestia's wallpaper changed. If it is one of the thumbnails, it plays the matching video with mpvpaper. If it is any other image, it stops the video.
-
-So switching between animated and static wallpapers is just picking a different entry in the same picker.
+> Unofficial project. Not affiliated with Caelestia.
 
 ## Features
 
-- One command, `animwall`, with subcommands (`sync`, `set`, `search`, `random`, `watch`, `toggle`, `stop`, `status`, `doctor`)
-- Automatic pause (the video is frozen, not just hidden):
-  - on battery
-  - when a fullscreen window is on the active workspace (Hyprland)
-  - manual stop/start with `animwall toggle`
-- Choose which monitors get the video (`OUTPUTS="DP-1 HDMI-A-1"`)
-- Config file, auto-detects Caelestia's wallpaper folder from `shell.json`
-- Works with mp4, webm, mkv, mov, gif
-- Single instance guard, clean shutdown (no orphaned players)
+- **Multi-desktop & multi-distro** — auto-detects your wallpaper backend (`caelestia`, `awww`/`swww`, `hyprpaper`, `swaybg`, `gnome`, `kde`, `xfce`, `feh`, `xwallpaper`, or standalone `mpvpaper`)
+- **Smart auto-pause** — freezes decoding (`SIGSTOP`/`SIGCONT`) on battery or when a fullscreen window is active (Hyprland, Sway, Niri, X11)
+- **Built-in online search** — `animwall search` queries 5 providers (MotionBGs, DesktopHut, Mixkit, Pexels, Pixabay) with live `chafa` thumbnails and `mpv` preview
+- **`wallfx` transition automation** — automatically rebuilds contouring maps (`wallfx perfil`) whenever new wallpapers or video thumbnails are added
+- **Zero-fork Caelestia integration** — generates `anim-*.png` thumbnails so Caelestia's picker and dynamic colour scheme work out of the box
+- **Multi-monitor & lightweight daemon** — `animwall watch -d` with single-instance `flock`, `SIGHUP` protection, and clean shutdown
+
+## How it works
+
+1. For every video in `VIDEO_DIR`, `animwall` extracts a full-resolution frame (`anim-<name>.png`) into `WALL_DIR`.
+2. Your desktop picker (such as Caelestia's `>wallpaper`) or `animwall set` selects that thumbnail as the static wallpaper.
+3. The `animwall watch` daemon sees the wallpaper change via `inotifywait` and launches `mpvpaper` over the background layer. Switching back to any static image stops the video cleanly.
 
 ## Requirements
 
-- Caelestia (the shell and the `caelestia` CLI)
-- Hyprland (other wlr-layer-shell compositors should work for playback; fullscreen pause is Hyprland-only)
-- `mpvpaper`, `ffmpeg`, `inotify-tools`, `util-linux` (for `flock`)
+- **Core**: `mpvpaper`, `ffmpeg`, `inotify-tools`, `util-linux` (`flock`)
+- **Online search** *(optional)*: `python3`, `fzf`, `chafa`, `mpv`
 
 ```sh
-yay -S mpvpaper
-sudo pacman -S ffmpeg inotify-tools
+# Arch Linux
+yay -S mpvpaper && sudo pacman -S ffmpeg inotify-tools util-linux
+
+# Debian / Ubuntu
+sudo apt install mpvpaper ffmpeg inotify-tools util-linux
+
+# Fedora
+sudo dnf install mpvpaper ffmpeg inotify-tools util-linux
+
+# openSUSE
+sudo zypper install mpvpaper ffmpeg inotify-tools util-linux
 ```
 
-**Tested with:** caelestia-shell 2.5.0, caelestia-cli 1.1.3, mpvpaper 1.9, Hyprland 0.56.2 and 0.57.2 (CachyOS, fish). Pause on battery and on fullscreen verified on a laptop.
+<details>
+<summary>Optional packages for <code>animwall search</code></summary>
+
+```sh
+# Arch
+sudo pacman -S python fzf chafa mpv
+
+# Debian / Ubuntu
+sudo apt install python3 fzf chafa mpv
+
+# Fedora
+sudo dnf install python3 fzf chafa mpv
+
+# openSUSE
+sudo zypper install python3 fzf chafa mpv
+```
+
+</details>
 
 ## Install
 
@@ -49,32 +76,27 @@ git clone https://github.com/Maaar31/animwall.git animwall && cd animwall
 animwall doctor
 ```
 
-`install.sh` copies the script to `~/.local/bin` and creates `~/.config/animwall/config`.
-Make sure `~/.local/bin` is in your `PATH` (fish: `fish_add_path ~/.local/bin`).
+`install.sh` installs `animwall` and `animwall-search` into `~/.local/bin` and creates `~/.config/animwall/config`. Make sure `~/.local/bin` is in your `PATH`.
 
 ## Setup
 
-**1. Make Caelestia's picker read your wallpaper folder.** By default it reads `~/Pictures/Wallpapers`. To use another folder, set it in `~/.config/caelestia/shell.json` (the file is not created by default):
-
-```json
-{
-  "paths": {
-    "wallpaperDir": "/home/you/Pictures/Wallpapers"
-  }
-}
-```
-
-animwall reads this value automatically, so the thumbnails end up where the picker looks.
-
-**2. Put videos in `<wallpaperDir>/anim/`**, then:
+**1. Put videos in `VIDEO_DIR`** (default: `~/Pictures/Wallpapers/anim`), then generate thumbnails:
 
 ```sh
 animwall sync
 ```
 
-**3. Start the daemon with Hyprland.**
+*(With Caelestia, `WALL_DIR` is auto-detected from `paths.wallpaperDir` in `~/.config/caelestia/shell.json`.)*
 
-Lua config (`~/.config/caelestia/hypr-user.lua` with the Caelestia dots, or `hyprland.lua`):
+**2. Start the daemon**
+
+From a terminal (survives closing the terminal):
+
+```sh
+animwall watch -d
+```
+
+Or autostart in Hyprland (`~/.config/caelestia/hypr-user.lua` or `hyprland.conf`) using the **full path** (Hyprland's `PATH` usually lacks `~/.local/bin`):
 
 ```lua
 hl.on("hyprland.start", function()
@@ -84,68 +106,78 @@ end)
 hl.bind("SUPER + SHIFT + B", hl.dsp.exec_cmd("/home/YOU/.local/bin/animwall toggle"))
 ```
 
-Replace `/home/YOU` with your home directory.
-
-Classic `hyprland.conf`:
-
-```
+```ini
 exec-once = /home/YOU/.local/bin/animwall watch
 bind = SUPER SHIFT, B, exec, /home/YOU/.local/bin/animwall toggle
 ```
-
-**Use the full path.** Hyprland's own `PATH` usually does not include `~/.local/bin` (your shell's `fish_add_path` / `.bashrc` only affect your terminal). With a bare `animwall`, the daemon silently never starts at login, even though `animwall watch` works fine when you run it by hand.
-Apply Lua config changes by logging out and in rather than reloading: a reload can start a second copy of your shell on some setups.
-
-**4. Pick a thumbnail** in Caelestia: open the launcher, type `>wallpaper`, choose an `anim-*` entry.
 
 ## Usage
 
 ```
 animwall sync [--prune]   make thumbnails for new videos (--prune removes orphan ones)
-animwall set <video>      select a video in Caelestia and play it
+animwall rebuild          rebuild wallfx transition maps for the whole wallpaper folder
+animwall set <video>      select a video and play it
 animwall search <words>   find a wallpaper online, preview it, apply it
 animwall random           select a random video
-animwall watch            daemon (start it from Hyprland)
-animwall apply            one-shot sync of the player with Caelestia's current wallpaper
-animwall toggle           stop the video / start it again (the thumbnail stays as a static wallpaper)
+animwall watch [-d]       daemon (-d detaches to background)
+animwall apply            one-shot sync of the player with the current wallpaper
+animwall toggle           stop or resume the video (thumbnail stays as static wallpaper)
 animwall stop             stop the video
-animwall status           what is playing, and whether it is paused
-animwall doctor           check dependencies, paths and detection
+animwall status           show what is playing and pause state
+animwall doctor           check dependencies, backend, paths, and detection
 ```
+
+## Online search
+
+Pure Python stdlib — no `pip` dependencies required.
+
+| Flag | Provider | Style | API key |
+|---|---|---|---|
+| `-m` | **MotionBGs** | Anime, gaming, abstract | None |
+| `-d` | **DesktopHut** | Anime, gaming, sci-fi | None |
+| `-x` | **Mixkit** | Nature, urban, abstract | None |
+| `-p` | **Pexels** | Nature, 1080p/4K footage | Optional (`--set-key pexels`) |
+| `-b` | **Pixabay** | Nature, animations, loops | Optional (`--set-key pixabay`) |
+
+```sh
+animwall search "ken kaneki"       # all active providers
+animwall search -m "cyberpunk"     # MotionBGs only
+animwall search -s mixkit,desktophut ocean
+animwall search --set-key pexels   # or pixabay (saved with chmod 600)
+```
+
+In the picker: `enter` apply · `ctrl-d` save without applying · `ctrl-p` video preview (`mpv`) · `tab` multi-select · `ctrl-o` open source page.
 
 ## Configuration
 
-`~/.config/animwall/config` is plain bash. Every line is optional. See [`config.example`](config.example).
+`~/.config/animwall/config` is plain bash (every line is optional, see [`config.example`](config.example)):
 
 | Variable | Default | Meaning |
 |---|---|---|
-| `WALL_DIR` | from `shell.json`, else `~/Pictures/Wallpapers` | folder Caelestia's picker reads |
+| `BACKEND` | `auto` | `caelestia`, `awww`, `swww`, `hyprpaper`, `swaybg`, `gnome`, `kde`, `xfce`, `feh`, `xwallpaper`, `mpvpaper` |
+| `WALLFX_AUTO` | `1` | auto-rebuild `wallfx` contouring maps when new wallpapers/thumbnails are added |
+| `WALL_DIR` | auto-detected | folder for wallpapers and thumbnails |
 | `VIDEO_DIR` | `$WALL_DIR/anim` | where your videos live |
 | `OUTPUTS` | `*` | monitors that get the video, e.g. `"DP-1 HDMI-A-1"` |
 | `BATTERY_PAUSE` | `1` | freeze on battery |
-| `FULLSCREEN_PAUSE` | `1` | freeze when the active workspace has a fullscreen window |
-| `FRAME_AT` | `2` | second used for the thumbnail (it also drives Caelestia's colours) |
-| `LAYER` | `bottom` | mpvpaper layer (`bottom` sits above Caelestia's background layer, below windows) |
+| `FULLSCREEN_PAUSE` | `1` | freeze when a fullscreen window is active |
+| `FRAME_AT` | `2` | second used for the thumbnail |
+| `LAYER` | `bottom` | mpvpaper layer (`bottom` or `background`) |
 | `MPV_OPTIONS` | `no-audio loop hwdec=auto` | options passed to mpv |
 
-## Limitations (read this)
+## Limitations
 
-- It relies on Caelestia writing the current wallpaper path to `~/.local/state/caelestia/wallpaper/path.txt`. That is an internal detail and could change. `animwall doctor` tells you if the file is missing.
-- Pausing uses `SIGSTOP`/`SIGCONT` on the mpvpaper process: it stops decoding and CPU/GPU work, but the process and its memory stay.
-- Fullscreen detection only looks at the **active workspace** of the focused monitor (`hyprctl activeworkspace`), not at every monitor. Windows that are merely maximized do not pause the video.
-- Every monitor listed in `OUTPUTS` runs its own mpvpaper instance. The same video plays on all of them: there is no per-monitor assignment of different videos yet.
-- Two videos with the same file name but different extensions share one thumbnail name.
-- mpvpaper is heavier than dedicated wallpaper daemons. If memory matters to you, look at other tools.
+- Pausing uses `SIGSTOP`/`SIGCONT` on `mpvpaper`: decoding and GPU/CPU usage stop, while the process stays in memory.
+- Every monitor in `OUTPUTS` plays the same video.
+- Two videos with the same stem but different extensions share one thumbnail name.
 
 ## Troubleshooting
 
-- `animwall doctor` first.
-- Picker shows no `anim-*` entries: `paths.wallpaperDir` in `shell.json` does not match `WALL_DIR` (see `doctor`), or you have not run `animwall sync`.
-- Thumbnail selected but nothing plays: is `animwall watch` running? (`pgrep -af "animwall watch"`)
-- Video hidden behind Caelestia's own wallpaper: keep `LAYER="bottom"` (default). It sits above Caelestia's background layer and below your windows. If it is still hidden, check the `background` section of `shell.json`.
-- Picker shows no wallpapers after a long session (`caelestia shell wallpaper list` returns nothing): restart the shell with `pkill -x qs; sleep 2; caelestia shell -d`. This is a Caelestia/Quickshell quirk, not animwall.
-- Works when you start `animwall watch` by hand but not after login: Hyprland's `PATH` does not include `~/.local/bin`. Use the full path in your Hyprland config (see Setup). Check with `cat /proc/$(pgrep -x Hyprland)/environ | tr '\0' '\n' | grep '^PATH='`.
-- Using fish? Do not paste bash heredocs into it. Edit files with an editor.
+- Run `animwall doctor` first.
+- **Nothing plays after selecting a thumbnail**: check `pgrep -af "animwall watch"`.
+- **Video hidden behind Caelestia's wallpaper**: keep `LAYER="bottom"`.
+- **Daemon stops when closing terminal**: use `animwall watch -d`.
+- **Works manually but not at login**: use the full path `/home/YOU/.local/bin/animwall watch` in your compositor config.
 
 ## Uninstall
 
@@ -153,26 +185,8 @@ animwall doctor           check dependencies, paths and detection
 ./uninstall.sh
 ```
 
-Then remove `animwall watch` from your Hyprland config.
+Then remove `animwall watch` from your compositor config if added.
 
 ## License
 
-MIT
-
-## Online search
-
-Needs `python3`, `fzf`, `chafa` and `mpv` (distro-agnostic, stdlib only).
-
-Sources without an API key: **MotionBGs** (anime/gaming), **DesktopHut** (anime/gaming/sci-fi), **Mixkit** (nature/urban/abstract).  
-Optional API-key sources: **Pexels** and **Pixabay** (`--set-key pexels` / `--set-key pixabay`, stored with `chmod 600`).
-
-```sh
-animwall search "ken kaneki"      # all configured sources
-animwall search -m "cyberpunk"    # MotionBGs only (-d: DesktopHut, -x: Mixkit, -p: Pexels, -b: Pixabay)
-animwall search -s mixkit,desktophut ocean
-animwall search --set-key pexels  # or pixabay
-```
-
-In the picker: `enter` apply, `ctrl-d` save without applying, `ctrl-p` video preview (`mpv`), `tab` multi-select, `ctrl-o` open source page.
-
-Videos belong to their respective authors and providers (MotionBGs, DesktopHut, Mixkit, Pexels, Pixabay).
+[MIT](LICENSE)

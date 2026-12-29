@@ -1,7 +1,13 @@
 # animwall config  ->  ~/.config/animwall/config   (plain bash, every line optional)
 
-# Folder Caelestia's wallpaper picker reads (paths.wallpaperDir in shell.json).
-# Leave empty to auto-detect it from shell.json.
+# Wallpaper backend: "auto", "caelestia", "swww", "awww", "hyprpaper", "swaybg",
+# "gnome", "kde", "xfce", "feh", "xwallpaper", or "mpvpaper"
+#BACKEND="auto"
+
+# Auto-rebuild wallfx contouring maps when wallpapers/thumbnails are added (1/0)
+#WALLFX_AUTO=1
+
+# Folder for wallpapers and thumbnails. Empty = auto-detect.
 #WALL_DIR="$HOME/Pictures/Wallpapers"
 
 # Where your videos live. Default: $WALL_DIR/anim

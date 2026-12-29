@@ -3,23 +3,26 @@
 # Unofficial. Not affiliated with the Caelestia project.
 set -u
 
-VERSION="0.1.1"
+VERSION="0.2.0"
 
 # ---------------------------------------------------------------------------
 # Defaults. Override any of them in ~/.config/animwall/config
 # ---------------------------------------------------------------------------
-WALL_DIR=""                 # folder Caelestia's picker reads. Empty = auto-detect from shell.json
+WALL_DIR=""                 # folder for wallpapers/thumbnails. Empty = auto-detect
 VIDEO_DIR=""                # where your videos live. Empty = $WALL_DIR/anim
+BACKEND="auto"              # auto | caelestia | swww | awww | hyprpaper | swaybg | gnome | kde | xfce | feh | xwallpaper | mpvpaper
+WALLFX_AUTO=1               # auto-rebuild wallfx contouring maps when wallpapers/thumbnails are added
 THUMB_PREFIX="anim-"        # thumbnails are named <prefix><video-name>.png
 FRAME_AT=2                  # second of the video used for the thumbnail / theme colours
 OUTPUTS="*"                 # "*" = all monitors, or space separated names: "DP-1 HDMI-A-1"
 LAYER="bottom"              # mpvpaper layer (bottom or background)
 MPV_OPTIONS="no-audio loop hwdec=auto"
 BATTERY_PAUSE=1             # freeze the video while on battery
-FULLSCREEN_PAUSE=1          # freeze the video while a fullscreen window is on the active workspace (Hyprland)
+FULLSCREEN_PAUSE=1          # freeze the video while a fullscreen window is active
 GUARD_INTERVAL=2            # seconds between pause checks
 CAELESTIA_STATE="${XDG_STATE_HOME:-$HOME/.local/state}/caelestia/wallpaper/path.txt"
 CAELESTIA_SHELL_JSON="${XDG_CONFIG_HOME:-$HOME/.config}/caelestia/shell.json"
+ANIMWALL_STATE="${XDG_STATE_HOME:-$HOME/.local/state}/animwall/current"
 
 CONFIG_FILE="${ANIMWALL_CONFIG:-${XDG_CONFIG_HOME:-$HOME/.config}/animwall/config}"
 # shellcheck disable=SC1090
@@ -40,11 +43,44 @@ detect_wall_dir() {
   fi
   d="${d/#\~/$HOME}"
   d="${d//\$HOME/$HOME}"
-  printf '%s\n' "${d:-$HOME/Pictures/Wallpapers}"
+  if [ -z "$d" ]; then
+    if [ -d "$HOME/Pictures/wallpapers" ] && [ ! -d "$HOME/Pictures/Wallpapers" ]; then
+      d="$HOME/Pictures/wallpapers"
+    else
+      d="$HOME/Pictures/Wallpapers"
+    fi
+  fi
+  printf '%s\n' "$d"
+}
+
+detect_backend() {
+  if [ "$BACKEND" != "auto" ]; then
+    printf '%s\n' "$BACKEND"
+    return 0
+  fi
+  if command -v caelestia >/dev/null 2>&1 && { [ -f "$CAELESTIA_STATE" ] || pgrep -x qs >/dev/null 2>&1; }; then
+    echo caelestia; return 0
+  fi
+  if command -v awww >/dev/null 2>&1; then echo awww; return 0; fi
+  if command -v swww >/dev/null 2>&1; then echo swww; return 0; fi
+  if command -v hyprpaper >/dev/null 2>&1 && [ -n "${HYPRLAND_INSTANCE_SIGNATURE:-}" ]; then echo hyprpaper; return 0; fi
+  if command -v swaybg >/dev/null 2>&1 && [ -n "${WAYLAND_DISPLAY:-}" ]; then echo swaybg; return 0; fi
+  if command -v plasma-apply-wallpaperimage >/dev/null 2>&1 && [ "${XDG_CURRENT_DESKTOP:-}" = "KDE" ]; then echo kde; return 0; fi
+  if command -v gsettings >/dev/null 2>&1 && [[ "${XDG_CURRENT_DESKTOP:-}" == *GNOME* ]]; then echo gnome; return 0; fi
+  if command -v xfconf-query >/dev/null 2>&1 && [[ "${XDG_CURRENT_DESKTOP:-}" == *XFCE* ]]; then echo xfce; return 0; fi
+  if command -v feh >/dev/null 2>&1 && [ -n "${DISPLAY:-}" ]; then echo feh; return 0; fi
+  if command -v xwallpaper >/dev/null 2>&1 && [ -n "${DISPLAY:-}" ]; then echo xwallpaper; return 0; fi
+  echo mpvpaper
 }
 
 [ -n "$WALL_DIR" ] || WALL_DIR="$(detect_wall_dir)"
 [ -n "$VIDEO_DIR" ] || VIDEO_DIR="$WALL_DIR/anim"
+ACTIVE_BACKEND="$(detect_backend)"
+if [ "$ACTIVE_BACKEND" = "caelestia" ]; then
+  STATE_FILE="$CAELESTIA_STATE"
+else
+  STATE_FILE="$ANIMWALL_STATE"
+fi
 
 VIDEO_EXTS=(mp4 webm mkv mov gif)
 
@@ -158,9 +194,20 @@ on_battery() {
 }
 
 fullscreen_active() {
-  [ -n "${HYPRLAND_INSTANCE_SIGNATURE:-}" ] || return 1
-  command -v hyprctl >/dev/null 2>&1 || return 1
-  hyprctl activeworkspace 2>/dev/null | grep -qE 'hasfullscreen:[[:space:]]*(1|true)'
+  if [ -n "${HYPRLAND_INSTANCE_SIGNATURE:-}" ] && command -v hyprctl >/dev/null 2>&1; then
+    hyprctl activeworkspace 2>/dev/null | grep -qE 'hasfullscreen:[[:space:]]*(1|true)' && return 0
+  elif [ -n "${SWAYSOCK:-}" ] && command -v swaymsg >/dev/null 2>&1; then
+    swaymsg -t get_tree 2>/dev/null | grep -q '"fullscreen_mode":[[:space:]]*1' && return 0
+  elif [ -n "${NIRI_SOCKET:-}" ] && command -v niri >/dev/null 2>&1; then
+    niri msg -j focused-window 2>/dev/null | grep -q '"is_fullscreen":[[:space:]]*true' && return 0
+  elif [ -n "${DISPLAY:-}" ] && command -v xprop >/dev/null 2>&1; then
+    local wid
+    wid="$(xprop -root _NET_ACTIVE_WINDOW 2>/dev/null | awk '{print $NF}')"
+    if [ -n "$wid" ] && [ "$wid" != "0x0" ]; then
+      xprop -id "$wid" _NET_WM_STATE 2>/dev/null | grep -q '_NET_WM_STATE_FULLSCREEN' && return 0
+    fi
+  fi
+  return 1
 }
 
 guard_loop() {
@@ -189,13 +236,77 @@ guard_loop() {
 }
 
 # ---------------------------------------------------------------------------
+# wallfx transition automation (contouring + random points)
+# ---------------------------------------------------------------------------
+wallfx_available() {
+  [ "$WALLFX_AUTO" = 1 ] && command -v wallfx >/dev/null 2>&1
+}
+
+wallfx_rebuild_img() {  # wallfx_rebuild_img <image>
+  local img="$1"
+  wallfx_available || return 0
+  [ -f "$img" ] || return 0
+  wallfx perfil "$img" >/dev/null 2>&1 || true
+}
+
+wallfx_warm_bg() {
+  wallfx_available || return 0
+  (wallfx warm "$WALL_DIR" >/dev/null 2>&1 &)
+}
+
+apply_backend_wallpaper() {  # apply_backend_wallpaper <thumb> <video>
+  local t="$1" v="$2"
+  mkdir -p "$(dirname -- "$STATE_FILE")"
+  case "$ACTIVE_BACKEND" in
+    caelestia)
+      caelestia wallpaper -n -f "$t"
+      return $?
+      ;;
+    swww|awww)
+      "$ACTIVE_BACKEND" img "$t" >/dev/null 2>&1 || true
+      ;;
+    hyprpaper)
+      hyprctl hyprpaper preload "$t" >/dev/null 2>&1 || true
+      hyprctl hyprpaper wallpaper ",$t" >/dev/null 2>&1 || true
+      ;;
+    swaybg)
+      pkill -x swaybg 2>/dev/null || true
+      swaybg -i "$t" -m fill >/dev/null 2>&1 &
+      disown $! 2>/dev/null || true
+      ;;
+    gnome)
+      gsettings set org.gnome.desktop.background picture-uri "file://$t" 2>/dev/null || true
+      gsettings set org.gnome.desktop.background picture-uri-dark "file://$t" 2>/dev/null || true
+      ;;
+    kde)
+      plasma-apply-wallpaperimage "$t" >/dev/null 2>&1 || true
+      ;;
+    xfce)
+      local prop
+      for prop in $(xfconf-query -c xfce4-desktop -l 2>/dev/null | grep 'last-image$'); do
+        xfconf-query -c xfce4-desktop -p "$prop" -s "$t" 2>/dev/null || true
+      done
+      ;;
+    feh)
+      feh --bg-fill "$t" 2>/dev/null || true
+      ;;
+    xwallpaper)
+      xwallpaper --zoom "$t" 2>/dev/null || true
+      ;;
+    mpvpaper)
+      ;;
+  esac
+  printf '%s\n' "$t" > "$STATE_FILE"
+}
+
+# ---------------------------------------------------------------------------
 # Commands
 # ---------------------------------------------------------------------------
 cmd_apply() {
-  # Look at the wallpaper Caelestia currently shows. If it is one of our
-  # thumbnails, play the matching video. Anything else: stop the video.
+  # Look at the current wallpaper state. If it is one of our thumbnails,
+  # play the matching video. Anything else: stop the video.
   local p="" name stem vid
-  [ -r "$CAELESTIA_STATE" ] && IFS= read -r p < "$CAELESTIA_STATE" || true
+  [ -r "$STATE_FILE" ] && IFS= read -r p < "$STATE_FILE" || true
   name="$(basename -- "$p")"
   if [[ "$name" == "$THUMB_PREFIX"*.png ]]; then
     stem="${name#"$THUMB_PREFIX"}"; stem="${stem%.png}"
@@ -220,6 +331,7 @@ cmd_sync() {
     (
       if make_thumb "$v" "$t"; then
         echo "thumbnail: $t"
+        wallfx_rebuild_img "$t"
       else
         echo "failed: $v" >&2
       fi
@@ -245,7 +357,7 @@ cmd_sync() {
   echo "done ($n new)"
 }
 
-cmd_set() {  # animwall set <video>  -> select it in Caelestia (and play it)
+cmd_set() {  # animwall set <video>  -> select it and play it
   local v t v_dir target
   [ $# -ge 1 ] || die "usage: animwall set <video>"
   v="$(realpath -- "$1")"; [ -f "$v" ] || die "no such file: $1"
@@ -257,8 +369,16 @@ cmd_set() {  # animwall set <video>  -> select it in Caelestia (and play it)
     v="$target"
   fi
   t="$(thumb_for "$v")"
-  [ -s "$t" ] || make_thumb "$v" "$t" || die "could not extract a frame from $v"
-  caelestia wallpaper -n -f "$t"
+  if [ ! -s "$t" ]; then
+    make_thumb "$v" "$t" || die "could not extract a frame from $v"
+    wallfx_rebuild_img "$t"
+  fi
+  apply_backend_wallpaper "$t" "$v"
+}
+
+cmd_rebuild() {
+  wallfx_available || die "wallfx not found (or WALLFX_AUTO=0)"
+  wallfx warm "$WALL_DIR"
 }
 
 cmd_random() {
@@ -270,21 +390,59 @@ cmd_random() {
 
 cmd_toggle() { if players_running; then stop_players; else cmd_apply; fi; }
 
+watch_library_loop() {
+  local -a dirs=("$VIDEO_DIR" "$WALL_DIR")
+  local dir fname t full
+  mkdir -p "$VIDEO_DIR" "$WALL_DIR"
+  while IFS=$'\t' read -r dir fname; do
+    full="$dir$fname"
+    [ -f "$full" ] || continue
+    if [ "$dir" = "$VIDEO_DIR/" ]; then
+      case "${fname,,}" in
+        *.mp4|*.webm|*.mkv|*.mov|*.gif)
+          t="$(thumb_for "$full")"
+          if [ ! -s "$t" ] && make_thumb "$full" "$t"; then
+            wallfx_rebuild_img "$t"
+          fi
+          ;;
+      esac
+    elif [ "$dir" = "$WALL_DIR/" ]; then
+      case "${fname,,}" in
+        "${THUMB_PREFIX}"*) ;;  # handled by sync / video watcher
+        *.png|*.jpg|*.jpeg|*.webp)
+          wallfx_rebuild_img "$full"
+          ;;
+      esac
+    fi
+  done < <(inotifywait -m -q -e close_write,moved_to --format '%w\t%f' "${dirs[@]}" 9>&-)
+}
+
 cmd_watch() {
+  if [ "${1:-}" = "-d" ] || [ "${1:-}" = "--daemon" ]; then
+    if command -v setsid >/dev/null 2>&1; then
+      setsid -f "$0" watch </dev/null >/dev/null 2>&1
+    else
+      nohup "$0" watch </dev/null >/dev/null 2>&1 &
+    fi
+    return 0
+  fi
   command -v inotifywait >/dev/null || die "inotify-tools is required"
   command -v mpvpaper >/dev/null || die "mpvpaper is required"
   exec 9>"$RUN/watch.lock"
   flock -n 9 || { echo "animwall: watch is already running" >&2; exit 0; }
 
   local state_dir state_file fname
-  state_dir="$(dirname -- "$CAELESTIA_STATE")"
-  state_file="$(basename -- "$CAELESTIA_STATE")"
-  mkdir -p "$state_dir"
+  state_dir="$(dirname -- "$STATE_FILE")"
+  state_file="$(basename -- "$STATE_FILE")"
+  mkdir -p "$state_dir" "$WALL_DIR" "$VIDEO_DIR"
 
+  trap '' HUP
   trap 'pkill -P $$ 2>/dev/null; stop_players' EXIT
   trap 'exit 0' INT TERM
 
   guard_loop 9>&- &
+  watch_library_loop 9>&- &
+  wallfx_warm_bg
   cmd_apply
   while IFS= read -r fname; do
     [ "$fname" = "$state_file" ] || continue
@@ -310,48 +468,70 @@ cmd_doctor() {
   local bin out
   echo "animwall $VERSION"
   echo "config file : $CONFIG_FILE $([ -f "$CONFIG_FILE" ] || echo '(not found, using defaults)')"
+  echo "backend     : $ACTIVE_BACKEND (config: $BACKEND)"
   echo "wallpaper dir: $WALL_DIR"
   echo "video dir    : $VIDEO_DIR"
-  echo "caelestia state: $CAELESTIA_STATE"
+  echo "state file   : $STATE_FILE"
   echo
-  for bin in mpvpaper ffmpeg inotifywait flock caelestia; do
+  for bin in mpvpaper ffmpeg inotifywait flock; do
     if command -v "$bin" >/dev/null 2>&1; then echo "  [ok] $bin"; else echo "  [!!] $bin is missing"; fi
   done
+  if [ "$ACTIVE_BACKEND" = "caelestia" ]; then
+    if command -v caelestia >/dev/null 2>&1; then echo "  [ok] caelestia"; else echo "  [!!] caelestia is missing"; fi
+  else
+    echo "  [i]  backend '$ACTIVE_BACKEND' active (caelestia not required)"
+  fi
+  if wallfx_available; then
+    echo "  [ok] wallfx (auto transition rebuild enabled)"
+  elif command -v wallfx >/dev/null 2>&1; then
+    echo "  [i]  wallfx found (WALLFX_AUTO=0)"
+  else
+    echo "  [i]  wallfx not installed (optional transition helper)"
+  fi
   for bin in python3 fzf chafa mpv; do
     if command -v "$bin" >/dev/null 2>&1; then echo "  [ok] $bin (search)"; else echo "  [i]  $bin missing (optional, needed for 'animwall search')"; fi
   done
   echo
   [ -d "$WALL_DIR" ]  && echo "  [ok] wallpaper dir exists" || echo "  [!!] wallpaper dir does not exist"
   [ -d "$VIDEO_DIR" ] && echo "  [ok] video dir exists ($(list_videos | wc -l) videos)" || echo "  [!!] video dir does not exist"
-  [ -f "$CAELESTIA_STATE" ] && echo "  [ok] Caelestia state file found: $(cat "$CAELESTIA_STATE")" \
-                            || echo "  [!!] Caelestia state file not found (pick a wallpaper once in Caelestia)"
-  if [ -f "$CAELESTIA_SHELL_JSON" ] && ! grep -q '"wallpaperDir"' "$CAELESTIA_SHELL_JSON"; then
-    echo "  [!!] shell.json has no paths.wallpaperDir: Caelestia's picker reads ~/Pictures/Wallpapers by default"
+  if [ "$ACTIVE_BACKEND" = "caelestia" ]; then
+    [ -f "$CAELESTIA_STATE" ] && echo "  [ok] Caelestia state file found: $(cat "$CAELESTIA_STATE")" \
+                              || echo "  [!!] Caelestia state file not found (pick a wallpaper once in Caelestia)"
+    if [ -f "$CAELESTIA_SHELL_JSON" ] && ! grep -q '"wallpaperDir"' "$CAELESTIA_SHELL_JSON"; then
+      echo "  [i]  shell.json has no paths.wallpaperDir (using default)"
+    fi
   fi
   if on_battery; then echo "  [i] on battery"; else echo "  [i] on AC (or no battery detected)"; fi
   if [ -n "${HYPRLAND_INSTANCE_SIGNATURE:-}" ] && command -v hyprctl >/dev/null 2>&1; then
     out="$(hyprctl activeworkspace 2>&1 | grep -E 'hasfullscreen' || true)"
-    if [ -n "$out" ]; then echo "  [ok] fullscreen detection works ($out)"
+    if [ -n "$out" ]; then echo "  [ok] fullscreen detection works (Hyprland)"
     else echo "  [!!] hyprctl does not report 'hasfullscreen': fullscreen pause will not work"; fi
+  elif [ -n "${SWAYSOCK:-}" ] && command -v swaymsg >/dev/null 2>&1; then
+    echo "  [ok] fullscreen detection works (Sway)"
+  elif [ -n "${NIRI_SOCKET:-}" ] && command -v niri >/dev/null 2>&1; then
+    echo "  [ok] fullscreen detection works (Niri)"
+  elif [ -n "${DISPLAY:-}" ] && command -v xprop >/dev/null 2>&1; then
+    echo "  [ok] fullscreen detection works (X11/xprop)"
   else
-    echo "  [i] not running under Hyprland: fullscreen pause disabled"
+    echo "  [i] fullscreen pause: no supported compositor/X11 query tool detected"
   fi
 }
 
 usage() {
   cat <<EOF
-animwall $VERSION - animated wallpapers for Caelestia
+animwall $VERSION - animated wallpapers for Linux desktops (Caelestia, Wayland, X11)
 
-  animwall sync [--prune]   make a thumbnail for every video (prune = delete orphan thumbnails)
-  animwall set <video>      select a video in Caelestia (and play it)
+  animwall sync [--prune]   make thumbnails for new videos (and rebuild wallfx maps if installed)
+  animwall rebuild          rebuild wallfx transition maps for the whole wallpaper folder
+  animwall set <video>      select a video and play it
   animwall search <words>   find a wallpaper online, preview it, apply it
   animwall random           select a random video
-  animwall watch            daemon: follows Caelestia's wallpaper, plays/stops the video, handles pausing
-  animwall apply            one-shot: sync the player with Caelestia's current wallpaper
+  animwall watch [-d]       daemon: syncs new wallpapers, follows active wallpaper, handles pausing (-d = background)
+  animwall apply            one-shot: sync the player with the current wallpaper
   animwall toggle           stop the video, or start it again
   animwall stop             stop the video (thumbnail stays as a static wallpaper)
   animwall status           show what is playing
-  animwall doctor           check dependencies and paths
+  animwall doctor           check dependencies, backend, paths and detection
 
 Config: $CONFIG_FILE
 EOF
@@ -359,10 +539,11 @@ EOF
 
 case "${1:-help}" in
   sync)    shift; cmd_sync "$@" ;;
+  rebuild) cmd_rebuild ;;
   set)     shift; cmd_set "$@" ;;
   search)  shift; ANIMWALL_VIDEO_DIR="$VIDEO_DIR" ANIMWALL_SELF="$(realpath -- "$0")" exec "$(dirname -- "$(realpath -- "$0")")/animwall-search" "$@" ;;
   random)  cmd_random ;;
-  watch)   cmd_watch ;;
+  watch)   shift; cmd_watch "$@" ;;
   apply)   cmd_apply ;;
   toggle)  cmd_toggle ;;
   stop)    stop_players ;;

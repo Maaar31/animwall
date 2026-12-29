@@ -17,14 +17,16 @@ fi
 echo "installed $PREFIX/bin/animwall"
 
 missing=()
-for b in mpvpaper ffmpeg inotifywait flock caelestia; do
+for b in mpvpaper ffmpeg inotifywait flock; do
   command -v "$b" >/dev/null 2>&1 || missing+=("$b")
 done
 if [ ${#missing[@]} -gt 0 ]; then
   echo
   echo "missing: ${missing[*]}"
-  echo "  Arch:  yay -S mpvpaper && sudo pacman -S ffmpeg inotify-tools util-linux"
-  echo "  (caelestia is your existing Caelestia install)"
+  echo "  Arch:          yay -S mpvpaper && sudo pacman -S ffmpeg inotify-tools util-linux"
+  echo "  Debian/Ubuntu: sudo apt install mpvpaper ffmpeg inotify-tools util-linux"
+  echo "  Fedora:        sudo dnf install mpvpaper ffmpeg inotify-tools util-linux"
+  echo "  openSUSE:      sudo zypper install mpvpaper ffmpeg inotify-tools util-linux"
 fi
 
 opt_missing=()

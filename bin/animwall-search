@@ -86,7 +86,9 @@ class MotionBGsParser(HTMLParser):
             mid, name, _ = m.groups()
             title = re.sub(r"\s+(live|animated) wallpaper$", "", self.link.get("title") or name, flags=re.I)
             href = urllib.parse.urljoin("https://motionbgs.com", self.link.get("href") or "")
-            self.items[mid] = (mid, name, " ".join(title.split()), urllib.parse.urljoin("https://motionbgs.com", src), href)
+            raw_img = re.sub(r"/i/(?:c/)?\d+x\d+/media/", "/media/", src)
+            img_u = urllib.parse.urljoin("https://motionbgs.com", raw_img)
+            self.items[mid] = (mid, name, " ".join(title.split()), img_u, href)
 
     def handle_endtag(self, tag):
         if tag == "a":
@@ -166,7 +168,8 @@ def search_mixkit(query):
             mid = vid_id_m.group(1)
             title = " ".join((obj.get("name") or f"mixkit-{mid}").split())
             name = re.sub(r"[^a-z0-9]+", "-", title.lower()).strip("-") or "mixkit"
-            thumb_u = obj.get("thumbnailUrl") or f"https://assets.mixkit.co/videos/{mid}/{mid}-thumb-360-0.jpg"
+            thumb_u = obj.get("thumbnailUrl") or f"https://assets.mixkit.co/videos/{mid}/{mid}-thumb-720-0.jpg"
+            thumb_u = thumb_u.replace("-thumb-360-0.jpg", "-thumb-720-0.jpg")
             preview_u = obj.get("embedUrl") or f"https://assets.mixkit.co/videos/{mid}/{mid}-360.mp4"
             dl_u = f"https://assets.mixkit.co/videos/{mid}/{mid}-1080.mp4" if mid in avail_1080 else (obj.get("contentUrl") or preview_u)
             qual = "1080p" if mid in avail_1080 else ("/".join(obj.get("videoQuality") or []) or "HD")
@@ -231,10 +234,10 @@ def search_pixabay(query):
 # ---------------------------------------------------------------------------
 def ensure_thumb(url, key):
     CACHE.mkdir(parents=True, exist_ok=True)
-    f = CACHE / f"{key}.img"
+    f = CACHE / f"v2-{key}.img"
     if f.exists() and f.stat().st_size > 0:
         return f
-    part = CACHE / f".{key}.{os.getpid()}.part"
+    part = CACHE / f".v2-{key}.{os.getpid()}.part"
     try:
         with fetch(url) as r:
             part.write_bytes(r.read())
@@ -258,7 +261,12 @@ def thumb(url, key, title="", meta="", local_flag="0"):
         print(f"{DIM}preview unavailable: {e}{RESET}")
         return
     img_lines = max(6, lines - 4)
-    subprocess.run(["chafa", "--animate=off", "-s", f"{cols}x{img_lines}", str(f)])
+    res = subprocess.run(
+        ["chafa", "--animate=off", "--align=mid,mid", "--scale=max", "-s", f"{cols}x{img_lines}", str(f)],
+        stderr=subprocess.DEVNULL,
+    )
+    if res.returncode != 0:
+        subprocess.run(["chafa", "--animate=off", "-s", f"{cols}x{img_lines}", str(f)])
 
 
 def prefetch_thumbs(items, limit=24):
