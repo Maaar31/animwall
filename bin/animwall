@@ -152,16 +152,19 @@ stop_players() {
 }
 
 start_players() {  # start_players <video>
-  local vid="$1" out
+  local vid="$1" out opts="$MPV_OPTIONS"
   local -a outs
   if players_running && [ "$(cat "$RUN/current" 2>/dev/null)" = "$vid|$OUTPUTS" ]; then
     return 0   # already playing this video on these outputs
+  fi
+  if [[ "$opts" != *start=* ]] && [ "${FRAME_AT:-0}" != "0" ]; then
+    opts="$opts start=$FRAME_AT hr-seek=yes"
   fi
   stop_players
   read -ra outs <<< "$OUTPUTS"
   for out in "${outs[@]}"; do
     # 9>&- : do not leak the watch lock into the player
-    mpvpaper -l "$LAYER" -o "$MPV_OPTIONS" "$out" "$vid" >/dev/null 2>&1 9>&- &
+    mpvpaper -l "$LAYER" -o "$opts" "$out" "$vid" >/dev/null 2>&1 9>&- &
     echo $! >> "$RUN/pids"
   done
   disown -a 2>/dev/null || true
